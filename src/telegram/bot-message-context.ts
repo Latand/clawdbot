@@ -5,8 +5,8 @@ import { hasControlCommand } from "../auto-reply/command-detection.js";
 import { normalizeCommandBody } from "../auto-reply/commands-registry.js";
 import { formatInboundEnvelope, resolveEnvelopeFormatOptions } from "../auto-reply/envelope.js";
 import {
+  appendHistoryEntry,
   buildPendingHistoryContextFromMap,
-  recordPendingHistoryEntry,
   type HistoryEntry,
 } from "../auto-reply/reply/history.js";
 import { finalizeInboundContext } from "../auto-reply/reply/inbound-context.js";
@@ -300,6 +300,21 @@ export const buildTelegramMessageContext = async ({
   if (!rawBody) rawBody = placeholder;
   if (!rawBody && allMedia.length === 0) return null;
 
+  // Store ALL group messages in history (even without mention) for context
+  if (isGroup && historyKey && historyLimit > 0 && rawBody.trim()) {
+    appendHistoryEntry({
+      historyMap: groupHistories,
+      historyKey,
+      entry: {
+        sender: buildSenderLabel(msg, senderId || chatId),
+        body: rawBody,
+        timestamp: msg.date ? msg.date * 1000 : undefined,
+        messageId: typeof msg.message_id === "number" ? String(msg.message_id) : undefined,
+      },
+      limit: historyLimit,
+    });
+  }
+
   let bodyText = rawBody;
   if (!bodyText && allMedia.length > 0) {
     bodyText = `<media:image>${allMedia.length > 1 ? ` (${allMedia.length} images)` : ""}`;
@@ -348,19 +363,7 @@ export const buildTelegramMessageContext = async ({
   if (isGroup && requireMention && canDetectMention) {
     if (mentionGate.shouldSkip) {
       logger.info({ chatId, reason: "no-mention" }, "skipping group message");
-      if (historyKey && historyLimit > 0) {
-        recordPendingHistoryEntry({
-          historyMap: groupHistories,
-          historyKey,
-          limit: historyLimit,
-          entry: {
-            sender: buildSenderLabel(msg, senderId || chatId),
-            body: rawBody,
-            timestamp: msg.date ? msg.date * 1000 : undefined,
-            messageId: typeof msg.message_id === "number" ? String(msg.message_id) : undefined,
-          },
-        });
-      }
+      // Message already stored in history earlier (store ALL messages logic)
       return null;
     }
   }

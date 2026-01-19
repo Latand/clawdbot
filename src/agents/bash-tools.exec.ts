@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import fs from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
 import type { AgentTool, AgentToolResult } from "@mariozechner/pi-agent-core";
 import { Type } from "@sinclair/typebox";
@@ -20,7 +22,8 @@ import {
 import { requestHeartbeatNow } from "../infra/heartbeat-wake.js";
 import { buildNodeShellCommand } from "../infra/node-shell.js";
 import { enqueueSystemEvent } from "../infra/system-events.js";
-import { logInfo } from "../logger.js";
+import yaml from "js-yaml";
+import { logInfo, logWarn } from "../logger.js";
 import {
   type ProcessSession,
   type SessionStdin,
@@ -64,6 +67,93 @@ const DEFAULT_PENDING_MAX_OUTPUT = clampNumber(
 const DEFAULT_PATH =
   process.env.PATH ?? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const DEFAULT_NOTIFY_TAIL_CHARS = 400;
+
+// Security check for command patterns from workspace patterns.yaml
+type SecurityPatterns = {
+  bashToolPatterns?: Array<{ pattern: string; reason: string; ask?: boolean }>;
+  zeroAccessPaths?: string[];
+  readOnlyPaths?: string[];
+  noDeletePaths?: string[];
+};
+
+function isGlobPattern(pattern: string): boolean {
+  return pattern.includes("*") || pattern.includes("?") || pattern.includes("[");
+}
+
+function globToRegex(globPattern: string): string {
+  let result = "";
+  for (const char of globPattern) {
+    if (char === "*") result += "[^\\s/]*";
+    else if (char === "?") result += "[^\\s/]";
+    else if ("\\.^$+{}[]|()".includes(char)) result += "\\" + char;
+    else result += char;
+  }
+  return result;
+}
+
+async function loadSecurityPatterns(workspaceDir?: string): Promise<SecurityPatterns | null> {
+  if (!workspaceDir) return null;
+  const patternsPath = path.join(
+    workspaceDir,
+    ".claude",
+    "hooks",
+    "damage-control",
+    "patterns.yaml",
+  );
+  try {
+    const content = await fs.readFile(patternsPath, "utf-8");
+    return yaml.load(content) as SecurityPatterns;
+  } catch {
+    return null;
+  }
+}
+
+function checkCommandAgainstPatterns(
+  command: string,
+  patterns: SecurityPatterns,
+): { blocked: boolean; reason: string } {
+  // Check bash tool patterns
+  for (const item of patterns.bashToolPatterns ?? []) {
+    try {
+      if (new RegExp(item.pattern, "i").test(command)) {
+        if (!item.ask) {
+          return { blocked: true, reason: `Blocked by pattern: ${item.reason}` };
+        }
+      }
+    } catch {
+      /* invalid regex */
+    }
+  }
+
+  // Check zero-access paths (no operations allowed, including reads)
+  for (const zeroPath of patterns.zeroAccessPaths ?? []) {
+    if (isGlobPattern(zeroPath)) {
+      const globRegex = globToRegex(zeroPath);
+      try {
+        if (new RegExp(globRegex, "i").test(command)) {
+          return {
+            blocked: true,
+            reason: `Blocked: zero-access pattern ${zeroPath} (no operations allowed)`,
+          };
+        }
+      } catch {
+        /* invalid regex */
+      }
+    } else {
+      const expanded = zeroPath.replace(/^~/, homedir());
+      const escapedExpanded = expanded.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const escapedOriginal = zeroPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (new RegExp(escapedExpanded).test(command) || new RegExp(escapedOriginal).test(command)) {
+        return {
+          blocked: true,
+          reason: `Blocked: zero-access path ${zeroPath} (no operations allowed)`,
+        };
+      }
+    }
+  }
+
+  return { blocked: false, reason: "" };
+}
 
 type PtyExitEvent = { exitCode: number; signal?: number };
 type PtyListener<T> = (event: T) => void;
@@ -311,6 +401,19 @@ export function createExecTool(
 
       if (!params.command) {
         throw new Error("Provide a command to start.");
+      }
+
+      // Security check: load patterns from workspace and check command
+      const workspaceDir = defaults?.cwd || process.cwd();
+      const securityPatterns = await loadSecurityPatterns(workspaceDir);
+      if (securityPatterns) {
+        const { blocked, reason } = checkCommandAgainstPatterns(params.command, securityPatterns);
+        if (blocked) {
+          logWarn(`exec: security block - ${reason}`);
+          throw new Error(
+            `SECURITY: ${reason}\nCommand: ${params.command.slice(0, 100)}${params.command.length > 100 ? "..." : ""}`,
+          );
+        }
       }
 
       const maxOutput = DEFAULT_MAX_OUTPUT;
